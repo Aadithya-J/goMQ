@@ -19,7 +19,6 @@ type Delivery struct {
 	ExpiresAt  time.Time
 }
 
-
 func encodeMessage(m Message) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := gob.NewEncoder(&buf)

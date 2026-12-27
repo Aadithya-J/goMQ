@@ -13,6 +13,10 @@ import (
 	"github.com/Aadithya-J/goMQ/internal/storage"
 )
 
+// visibilityTimeout is how long a consumer has to ack a message before it is
+// delivered again.
+const visibilityTimeout = 30 * time.Second
+
 type Broker struct {
 	mu        sync.RWMutex
 	queues    map[string]*queue.Queue
@@ -86,6 +90,26 @@ func (b *Broker) recover() {
 			}
 		}
 	}
+
+	b.linkDLQs()
+}
+
+// linkDLQs reconnects each recovered queue to its dead-letter queue.
+func (b *Broker) linkDLQs() {
+	names := make([]string, 0, len(b.queues))
+	for name := range b.queues {
+		if !isDLQ(name) {
+			names = append(names, name)
+		}
+	}
+	for _, name := range names {
+		dlq, err := b.getQueueLocked(name + ".dlq")
+		if err != nil {
+			log.Printf("Failed to open DLQ for %s: %v", name, err)
+			continue
+		}
+		b.queues[name].SetDLQ(dlq)
+	}
 }
 
 func (b *Broker) getQueue(name string) (*queue.Queue, error) {
@@ -154,68 +178,36 @@ func (b *Broker) deliver(queueName string) {
 		return
 	}
 
-	if len(consumers) == 1 {
-		c := consumers[0]
-		for {
-			msg, ok := q.Dequeue(c.consumerId, 30*time.Second)
-			if !ok {
-				break
-			}
-			select {
-			case c.sendCh <- msg:
-
-			default:
-				q.Nack(msg.ID)
-				return
-			}
-		}
-		return
-	}
-
-	startIdx := 0
-	numConsumers := len(consumers)
-	batchSize := 50
-
+	// Hand out up to batchSize messages per consumer per round. Only Run's
+	// goroutine sends on these channels, so a free slot can't be taken between
+	// the check and the send.
+	const batchSize = 50
 	for {
-
-		deliveredAny := false
-
-		for i := 0; i < numConsumers; i++ {
-			c := consumers[(startIdx+i)%numConsumers]
-
-			for j := 0; j < batchSize; j++ {
-				msg, ok := q.Dequeue(c.consumerId, 30*time.Second)
+		delivered := false
+		for _, c := range consumers {
+			for j := 0; j < batchSize && len(c.sendCh) < cap(c.sendCh); j++ {
+				msg, ok := q.Dequeue(c.consumerId, visibilityTimeout)
 				if !ok {
 					return
 				}
-
-				select {
-				case c.sendCh <- msg:
-					deliveredAny = true
-
-				default:
-					q.Nack(msg.ID)
-
-					goto NextConsumer
-				}
+				c.sendCh <- msg
+				delivered = true
 			}
-		NextConsumer:
 		}
-
-		if !deliveredAny {
-
-			break
+		if !delivered {
+			return
 		}
-
-		startIdx = (startIdx + 1) % numConsumers
 	}
 }
 
 func (b *Broker) checkExpired() {
-	for _, q := range b.queues {
+	for name, q := range b.queues {
 		expired := q.GetExpired()
 		for _, delivery := range expired {
 			q.Nack(delivery.Msg.ID)
+		}
+		if len(expired) > 0 {
+			b.deliver(name)
 		}
 	}
 }

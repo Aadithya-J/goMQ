@@ -185,86 +185,83 @@ func (w *WAL) syncLoop() {
 	}
 }
 
+// Replay reads every record from the start of the log. If the last record is
+// incomplete, which happens when the process dies mid-write, it is cut off so
+// that new writes start on a clean boundary.
 func (w *WAL) Replay(handler func(Record) error) error {
 	w.mu.Lock()
-
 	defer w.mu.Unlock()
 
-	if _, err := w.file.Seek(0, 0); err != nil {
+	if _, err := w.file.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 
 	reader := bufio.NewReader(w.file)
-	header := make([]byte, 4)
+	var offset int64
 
 	for {
-		if _, err := io.ReadFull(reader, header); err != nil {
-			if err == io.EOF {
-				break
+		rec, size, err := readRecord(reader)
+		if err == io.EOF {
+			break
+		}
+		if err == io.ErrUnexpectedEOF {
+			if err := w.file.Truncate(offset); err != nil {
+				return err
 			}
-			return err
+			break
 		}
-
-		storedCRC := binary.BigEndian.Uint32(header)
-
-		typeByte, err := reader.ReadByte()
 		if err != nil {
 			return err
 		}
-
-		var tsBuf [8]byte
-		if _, err := io.ReadFull(reader, tsBuf[:]); err != nil {
+		if err := handler(rec); err != nil {
 			return err
 		}
-		ts := int64(binary.BigEndian.Uint64(tsBuf[:]))
-
-		var kLenBuf [2]byte
-		if _, err := io.ReadFull(reader, kLenBuf[:]); err != nil {
-			return err
-		}
-		kLen := int(binary.BigEndian.Uint16(kLenBuf[:]))
-
-		keyBuf := make([]byte, kLen)
-		if _, err := io.ReadFull(reader, keyBuf); err != nil {
-			return err
-		}
-
-		var vLenBuf [4]byte
-		if _, err := io.ReadFull(reader, vLenBuf[:]); err != nil {
-			return err
-		}
-		vLen := int(binary.BigEndian.Uint32(vLenBuf[:]))
-
-		valBuf := make([]byte, vLen)
-		if _, err := io.ReadFull(reader, valBuf); err != nil {
-			return err
-		}
-
-		totalPayloadLen := 1 + 8 + 2 + kLen + 4 + vLen
-		checkBuf := make([]byte, totalPayloadLen)
-
-		checkBuf[0] = typeByte
-		copy(checkBuf[1:], tsBuf[:])
-		copy(checkBuf[9:], kLenBuf[:])
-		copy(checkBuf[11:], keyBuf)
-		copy(checkBuf[11+kLen:], vLenBuf[:])
-		copy(checkBuf[11+kLen+4:], valBuf)
-
-		if crc32.ChecksumIEEE(checkBuf) != storedCRC {
-			return ErrCRCMismatch
-		}
-
-		err = handler(Record{
-			Type:      typeByte,
-			Timestamp: ts,
-			Key:       string(keyBuf),
-			Value:     valBuf,
-		})
-		if err != nil {
-			return err
-		}
+		offset += size
 	}
 
-	_, err := w.file.Seek(0, 2)
+	_, err := w.file.Seek(0, io.SeekEnd)
+	return err
+}
+
+// readRecord returns the next record and its size on disk. It returns io.EOF
+// at the end of the log and io.ErrUnexpectedEOF if a record is cut short.
+func readRecord(r io.Reader) (Record, int64, error) {
+	// crc(4) type(1) timestamp(8) key length(2)
+	head := make([]byte, 15)
+	if _, err := io.ReadFull(r, head); err != nil {
+		return Record{}, 0, err
+	}
+	keyLen := int(binary.BigEndian.Uint16(head[13:15]))
+
+	key := make([]byte, keyLen+4) // key, then value length
+	if _, err := io.ReadFull(r, key); err != nil {
+		return Record{}, 0, unexpected(err)
+	}
+	valLen := binary.BigEndian.Uint32(key[keyLen:])
+
+	val := make([]byte, valLen)
+	if _, err := io.ReadFull(r, val); err != nil {
+		return Record{}, 0, unexpected(err)
+	}
+
+	crc := crc32.ChecksumIEEE(head[4:])
+	crc = crc32.Update(crc, crc32.IEEETable, key)
+	crc = crc32.Update(crc, crc32.IEEETable, val)
+	if crc != binary.BigEndian.Uint32(head[:4]) {
+		return Record{}, 0, ErrCRCMismatch
+	}
+
+	return Record{
+		Type:      head[4],
+		Timestamp: int64(binary.BigEndian.Uint64(head[5:13])),
+		Key:       string(key[:keyLen]),
+		Value:     val,
+	}, int64(len(head) + len(key) + len(val)), nil
+}
+
+func unexpected(err error) error {
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
 	return err
 }

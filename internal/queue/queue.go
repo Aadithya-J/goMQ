@@ -36,6 +36,14 @@ func (q *Queue) SetDLQ(dlq *Queue) {
 	q.DLQ = dlq
 }
 
+// Close flushes and closes the queue's log.
+func (q *Queue) Close() error {
+	if q.wal == nil {
+		return nil
+	}
+	return q.wal.Close()
+}
+
 func (q *Queue) Enqueue(msg Message) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()

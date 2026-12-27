@@ -7,11 +7,23 @@ import (
 	"log"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Aadithya-J/goMQ/internal/queue"
 	"github.com/Aadithya-J/goMQ/internal/wire"
 )
+
+// The start time keeps IDs unique across restarts and the counter keeps them
+// unique within a run. The clock alone repeats when publishes arrive quickly.
+var (
+	startedAt = time.Now().UnixNano()
+	messageN  atomic.Uint64
+)
+
+func nextMessageID() string {
+	return fmt.Sprintf("msg-%d-%d", startedAt, messageN.Add(1))
+}
 
 func (s *Server) handleConnection(conn net.Conn) {
 	reader := bufio.NewReader(conn)
@@ -72,9 +84,9 @@ func (s *Server) handleConnection(conn net.Conn) {
 }
 
 func (s *Server) writeLoop(conn net.Conn, sendCh chan queue.Message) {
-	
+
 	w := bufio.NewWriterSize(conn, 4096)
-	
+
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -89,7 +101,7 @@ func (s *Server) writeLoop(conn net.Conn, sendCh chan queue.Message) {
 				conn.Close()
 				return
 			}
-			
+
 			if len(sendCh) == 0 {
 				w.Flush()
 			}
@@ -114,7 +126,7 @@ func (s *Server) handlePublish(cmdStr string) {
 	body := strings.TrimSpace(msgParts[2])
 
 	s.broker.Publish(exch, key, queue.Message{
-		ID:   fmt.Sprintf("msg-%d", time.Now().UnixNano()),
+		ID:   nextMessageID(),
 		Body: []byte(body),
 	})
 }
